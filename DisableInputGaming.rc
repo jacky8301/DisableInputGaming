@@ -1,0 +1,7 @@
+#include <windows.h>
+#include "Resource.h"
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+
+// Embed the application manifest
+1 RT_MANIFEST "app.manifest"
