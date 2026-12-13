@@ -1,3 +1,4 @@
+#pragma code_page(65001)
 #include <windows.h>
 #include "Resource.h"
 
@@ -6,5 +7,5 @@ LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 // 应用主图标（多尺寸 .ico）
 IDI_APPICON ICON "assets/app.ico"
 
-// Embed the application manifest
+// 嵌入应用清单
 1 RT_MANIFEST "app.manifest"

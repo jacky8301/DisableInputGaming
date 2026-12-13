@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <ctime>
 #include <string>
 #include <map>
 
@@ -9,6 +10,7 @@ struct AppSettings
     DWORD savedDefault = 0;
     DWORD savedActive = 0;
     bool pendingRestore = false;
+    std::time_t restoreAt = 0;
     struct Target {
         HWND window;
         DWORD original;
@@ -18,5 +20,6 @@ struct AppSettings
     bool Load(const std::wstring& file);
     bool Save(const std::wstring& file) const;
     bool SaveTargets(const std::wstring& file) const;
+    static bool SaveDeadline(const std::wstring& file, std::time_t deadline);
     static bool Clear(const std::wstring& file);
 };

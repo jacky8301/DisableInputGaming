@@ -2,7 +2,7 @@
 #include "TrayIcon.h"
 
 namespace {
-    int Run(HINSTANCE instance)
+    int Run(HINSTANCE instance, bool showPanel)
     {
         PWSTR local = nullptr;
         if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return 1;
@@ -12,7 +12,7 @@ namespace {
             return 1;
 
         TrayIcon tray(instance, dir + L"\\settings.ini");
-        if (!tray.Initialize()) return 1;
+        if (!tray.Initialize(showPanel)) return 1;
         MSG msg{};
         while (true)
         {
@@ -24,16 +24,19 @@ namespace {
     }
 }
 
-int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR args, int show)
 {
+    const bool showPanel = show != SW_HIDE && show != SW_SHOWMINIMIZED && show != SW_SHOWMINNOACTIVE &&
+                           _stricmp(args, "--background") != 0;
     // 持有对象句柄即可确保单实例，无需获取互斥锁所有权。
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"DisableInputGaming_SingleInstance");
     if (!mutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
         CloseHandle(mutex);
-        MessageBoxW(nullptr, L"DisableInputGaming 已在运行中。\n请查看系统托盘图标。",
-                    L"提示", MB_OK | MB_ICONINFORMATION);
+        if (showPanel && !TrayIcon::ShowExisting())
+            MessageBoxW(nullptr, L"程序已在运行，请右键单击托盘图标打开面板。",
+                        L"游戏输入助手", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
 
@@ -42,7 +45,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     int result = 1;
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok)
     {
-        result = Run(instance);
+        result = Run(instance, showPanel);
         Gdiplus::GdiplusShutdown(token);
     }
     CloseHandle(mutex);
