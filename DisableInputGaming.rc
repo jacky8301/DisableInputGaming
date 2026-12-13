@@ -3,5 +3,8 @@
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
+// 应用主图标（多尺寸 .ico）
+IDI_APPICON ICON "assets/app.ico"
+
 // Embed the application manifest
 1 RT_MANIFEST "app.manifest"

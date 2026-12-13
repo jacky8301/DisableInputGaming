@@ -1,5 +1,8 @@
 #pragma once
 
+// 应用主图标（资源编译器将数值最小的 ICON 资源作为 exe 图标）
+#define IDI_APPICON     100
+
 // Context menu command IDs
 #define IDM_TOGGLE_IME   1001
 #define IDM_AUTO_START   1002

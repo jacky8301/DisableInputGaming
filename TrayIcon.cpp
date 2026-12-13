@@ -1,446 +1,266 @@
 #include "pch.h"
 #include "TrayIcon.h"
-#include "ImeSwitcher.h"
 #include "Resource.h"
 
-// ── Static member initialization ──────────────────────────────
-
-ATOM TrayIcon::s_wndClassAtom = 0;
-
 namespace {
-    constexpr const wchar_t* WND_CLASS_NAME = L"DisableInputGaming_TrayWnd";
-    constexpr const wchar_t* APP_NAME       = L"DisableInputGaming";
-    constexpr const wchar_t* INI_SECTION    = L"Settings";
-    constexpr const wchar_t* INI_IME_KEY    = L"ImeDisabled";
-    constexpr const wchar_t* INI_AUTO_KEY   = L"AutoStart";
-    constexpr const wchar_t* INI_LAYOUT_KEY = L"SavedLayoutHex";
-    constexpr const wchar_t* AUTO_START_KEY =
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr auto className = L"DisableInputGaming_TrayWnd";
+    constexpr auto appName = L"DisableInputGaming";
+    constexpr auto runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr UINT trayCallback = WM_APP + 1;
+    constexpr UINT_PTR retryTimer = 1;
+    constexpr UINT_PTR layoutTimer = 2;
+
+    std::optional<bool> AutoStartState(const std::wstring& command)
+    {
+        wchar_t value[1024]{};
+        DWORD size = sizeof(value);
+        const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, runKey, appName,
+            RRF_RT_REG_SZ, nullptr, value, &size);
+        if (status == ERROR_FILE_NOT_FOUND) return false;
+        if (status != ERROR_SUCCESS) return std::nullopt;
+        return _wcsicmp(value, command.c_str()) == 0;
+    }
 }
 
-// ── Construction / Destruction ────────────────────────────────
-
-TrayIcon::TrayIcon(HINSTANCE hInstance)
-    : m_hInstance(hInstance)
-    , m_hWnd(nullptr)
-    , m_hIconNormal(nullptr)
-    , m_hIconDisabled(nullptr)
-    , m_uTaskbarRestartMsg(0)
-    , m_initialized(false)
+TrayIcon::TrayIcon(HINSTANCE instance, const std::wstring& file)
+    : m_instance(instance), m_ime(file), m_file(file)
 {
-    ZeroMemory(&m_nid,        sizeof(m_nid));
-    ZeroMemory(m_configDir,   sizeof(m_configDir));
-    ZeroMemory(m_configFile,  sizeof(m_configFile));
 }
 
 TrayIcon::~TrayIcon()
 {
-    if (m_hIconNormal)  DestroyIcon(m_hIconNormal);
-    if (m_hIconDisabled) DestroyIcon(m_hIconDisabled);
+    if (!m_exiting && m_ime.IsDisabled()) m_ime.Restore();
+    RemoveTrayIcon();
+    if (m_hWnd) DestroyWindow(m_hWnd);
+    if (m_normal) DestroyIcon(m_normal);
+    if (m_disabled) DestroyIcon(m_disabled);
 }
-
-// ── Initialize ────────────────────────────────────────────────
 
 BOOL TrayIcon::Initialize()
 {
-    // 1. Register the taskbar-restart message (system-wide)
-    m_uTaskbarRestartMsg = RegisterWindowMessage(L"TaskbarCreated");
+    m_restartMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = m_instance;
+    wc.lpszClassName = className;
+    if (!m_restartMsg || !RegisterClassW(&wc)) return FALSE;
 
-    // 2. Register window class (once)
-    if (s_wndClassAtom == 0)
-    {
-        WNDCLASSEXW wc = {};
-        wc.cbSize        = sizeof(wc);
-        wc.lpfnWndProc   = WndProc;
-        wc.hInstance     = m_hInstance;
-        wc.lpszClassName = WND_CLASS_NAME;
-        s_wndClassAtom = RegisterClassExW(&wc);
-        if (s_wndClassAtom == 0)
-            return FALSE;
-    }
+    m_hWnd = CreateWindowExW(0, className, L"", WS_POPUP, 0, 0, 0, 0,
+                            nullptr, nullptr, m_instance, this);
+    if (!m_hWnd) return FALSE;
 
-    // 3. Create hidden window (passes 'this' via lpParam → WM_CREATE)
-    m_hWnd = CreateWindowExW(
-        0, WND_CLASS_NAME, L"",
-        WS_POPUP,
-        0, 0, 0, 0,
-        nullptr, nullptr, m_hInstance, this);
+    wchar_t path[MAX_PATH]{};
+    const DWORD count = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (count && count + 2 < MAX_PATH) m_runCommand = L"\"" + std::wstring(path) + L"\"";
 
-    if (!m_hWnd)
-        return FALSE;
+    m_normal = CreateTrayIcon(Gdiplus::Color(76, 175, 80), L"中");
+    m_disabled = CreateTrayIcon(Gdiplus::Color(244, 67, 54), L"EN");
+    if (!m_normal || !m_disabled) return FALSE;
+    m_nid.cbSize = sizeof(m_nid);
+    m_nid.hWnd = m_hWnd;
+    m_nid.uID = 1;
+    m_nid.uCallbackMessage = trayCallback;
 
-    // 4. Set up config directory
-    wchar_t localAppData[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPath(nullptr, CSIDL_LOCAL_APPDATA,
-                                  nullptr, 0, localAppData)))
-    {
-        swprintf_s(m_configDir,  L"%s\\%s", localAppData, APP_NAME);
-    }
-    else
-    {
-        swprintf_s(m_configDir, L".\\%s", APP_NAME);
-    }
-    swprintf_s(m_configFile, L"%s\\settings.ini", m_configDir);
-
-    // 5. Load saved settings
-    LoadSettings();
-
-    // 6. Draw tray icons programmatically
-    m_hIconNormal   = CreateTrayIcon(Gdiplus::Color(76, 175, 80),  L"中");
-    m_hIconDisabled = CreateTrayIcon(Gdiplus::Color(244, 67, 54), L"EN");
-
-    // 7. Add the tray icon
-    AddTrayIcon();
-
-    // 8. Apply saved IME state on startup
-    if (m_settings.ImeDisabled)
-    {
-        ImeSwitcher::SetSavedLayoutHex(m_settings.SavedLayoutHex);
-        m_settings.ImeDisabled = ImeSwitcher::DisableIme();
-        if (!m_settings.ImeDisabled)
-            m_settings.SavedLayoutHex.clear();
-    }
-
-    // 9. Sync auto-start state with registry
-    UpdateAutoStartState();
-
-    m_initialized = true;
+    const bool resumed = m_ime.Resume(Layout::Foreground());
     UpdateTrayIcon();
-    SaveSettings();
+    SyncTimer();
+    if (!resumed)
+        ShowBalloon(L"加载输入法状态失败", L"请检查原键盘布局是否仍已安装，再尝试恢复。", NIIF_ERROR);
     return TRUE;
 }
 
-// ── Window Procedure ──────────────────────────────────────────
-
-LRESULT CALLBACK TrayIcon::WndProc(HWND hWnd, UINT msg,
-                                    WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK TrayIcon::WndProc(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    // On WM_CREATE, stash 'this' pointer from CreateWindowEx lpParam
     if (msg == WM_CREATE)
     {
-        CREATESTRUCT* cs = reinterpret_cast<CREATESTRUCT*>(lParam);
-        TrayIcon* pThis = static_cast<TrayIcon*>(cs->lpCreateParams);
-        SetWindowLongPtr(hWnd, GWLP_USERDATA,
-                         reinterpret_cast<LONG_PTR>(pThis));
-        pThis->m_hWnd = hWnd;
+        auto self = static_cast<TrayIcon*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        self->m_hWnd = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         return 0;
     }
-
-    TrayIcon* pThis = reinterpret_cast<TrayIcon*>(
-        GetWindowLongPtr(hWnd, GWLP_USERDATA));
-
-    if (pThis)
-        return pThis->HandleMessage(msg, wParam, lParam);
-
-    return DefWindowProc(hWnd, msg, wParam, lParam);
+    auto self = reinterpret_cast<TrayIcon*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (self) return self->HandleMessage(msg, wParam, lParam);
+    return DefWindowProcW(window, msg, wParam, lParam);
 }
 
 LRESULT TrayIcon::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == m_restartMsg)
+    {
+        m_added = false;
+        UpdateTrayIcon();
+        return 0;
+    }
     switch (msg)
     {
-    // ── Tray icon events ──────────────────────────────────
-    case WM_TRAY_CALLBACK:
-        switch (lParam)
+    case trayCallback:
+        if (lParam == WM_LBUTTONUP) ToggleIme(Layout::Foreground());
+        if (lParam == WM_RBUTTONUP) ShowContextMenu();
+        return 0;
+    case WM_TIMER:
+        if (wParam == retryTimer) UpdateTrayIcon();
+        if (wParam == layoutTimer && m_ime.IsDisabled() && !m_ime.Restoring())
         {
-        case WM_LBUTTONUP:
-            ToggleIme();
-            break;
-        case WM_RBUTTONUP:
-            ShowContextMenu();
-            break;
+            const bool success = m_ime.Enforce(Layout::Foreground());
+            if (!success && !m_warned)
+                ShowBalloon(L"前台切换失败", L"当前应用未接受英文布局。请检查权限或手动切换。", NIIF_WARNING);
+            m_warned = !success;
         }
         return 0;
-
-    // ── Context menu commands ─────────────────────────────
     case WM_COMMAND:
         switch (LOWORD(wParam))
         {
-        case IDM_TOGGLE_IME:  ToggleIme();    break;
-        case IDM_AUTO_START:  OnAutoStart();  break;
-        case IDM_EXIT:        OnExit();       break;
+        case IDM_TOGGLE_IME: ToggleIme(Layout::Foreground()); break;
+        case IDM_AUTO_START: OnAutoStart(); break;
+        case IDM_EXIT: OnExit(); break;
         }
         return 0;
-
-    // ── Explorer restart → re-add tray icon ───────────────
-    default:
-        // Check against registered taskbar-restart message
-        if (msg == m_uTaskbarRestartMsg)
-        {
-            AddTrayIcon();
-            return 0;
-        }
-        break;
+    case WM_CLOSE:
+        OnExit();
+        return 0;
+    case WM_ENDSESSION:
+        if (wParam) OnExit(true);
+        return 0;
     }
-
-    return DefWindowProc(m_hWnd, msg, wParam, lParam);
-}
-
-// ── Tray Icon Management ──────────────────────────────────────
-
-void TrayIcon::AddTrayIcon()
-{
-    m_nid.cbSize           = sizeof(NOTIFYICONDATAW);
-    m_nid.hWnd             = m_hWnd;
-    m_nid.uID              = 1;
-    m_nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    m_nid.uCallbackMessage = WM_TRAY_CALLBACK;
-    m_nid.hIcon            = m_settings.ImeDisabled
-                             ? m_hIconDisabled : m_hIconNormal;
-    wcscpy_s(m_nid.szTip, m_settings.ImeDisabled
-             ? L"输入法已禁用 (点击恢复)" : L"输入法正常");
-
-    Shell_NotifyIcon(NIM_ADD, &m_nid);
+    return DefWindowProcW(m_hWnd, msg, wParam, lParam);
 }
 
 void TrayIcon::UpdateTrayIcon()
 {
-    if (!m_initialized) return;
-
-    bool disabled = ImeSwitcher::IsDisabled();
-    m_nid.hIcon = disabled ? m_hIconDisabled : m_hIconNormal;
-    wcscpy_s(m_nid.szTip, disabled
-             ? L"输入法已禁用 (点击恢复)" : L"输入法正常");
-    m_nid.uFlags = NIF_ICON | NIF_TIP;
-    Shell_NotifyIcon(NIM_MODIFY, &m_nid);
+    if (m_exiting) return;
+    m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    m_nid.hIcon = m_ime.IsDisabled() ? m_disabled : m_normal;
+    wcscpy_s(m_nid.szTip, m_ime.Restoring() ? L"恢复未完成（点击重试）" :
+             m_ime.IsDisabled() ? L"英文模式（点击恢复）" : L"输入法正常（点击切换到英文）");
+    // Explorer 重启或图标丢失时重新添加。重复添加失败时尝试更新现有图标。
+    m_added = (m_added && Shell_NotifyIconW(NIM_MODIFY, &m_nid)) ||
+              Shell_NotifyIconW(NIM_ADD, &m_nid) || Shell_NotifyIconW(NIM_MODIFY, &m_nid);
+    if (m_added) KillTimer(m_hWnd, retryTimer);
+    else SetTimer(m_hWnd, retryTimer, 2000, nullptr);
 }
 
 void TrayIcon::RemoveTrayIcon()
 {
-    Shell_NotifyIcon(NIM_DELETE, &m_nid);
+    if (m_added) Shell_NotifyIconW(NIM_DELETE, &m_nid);
+    m_added = false;
 }
 
-void TrayIcon::ShowBalloon(bool imeDisabled)
+void TrayIcon::ShowBalloon(const wchar_t* title, const wchar_t* message, DWORD type)
 {
-    m_nid.uFlags = NIF_INFO;
-    m_nid.dwInfoFlags = NIIF_INFO;
-    wcscpy_s(m_nid.szInfoTitle, imeDisabled
-             ? L"输入法已禁用" : L"输入法已恢复");
-
-    std::wstring savedName = ImeSwitcher::SavedLayoutName();
-    if (imeDisabled && !savedName.empty())
-    {
-        swprintf_s(m_nid.szInfo,
-                   L"已切换至纯英文键盘，游戏中不会误触输入法\n原输入法: %s",
-                   savedName.c_str());
-    }
-    else
-    {
-        wcscpy_s(m_nid.szInfo, L"输入法已恢复，可以正常使用中文输入");
-    }
-
-    Shell_NotifyIcon(NIM_MODIFY, &m_nid);
-
-    // Clear NIF_INFO so subsequent NIM_MODIFY calls work normally
-    m_nid.uFlags = 0;
-    Shell_NotifyIcon(NIM_MODIFY, &m_nid);
+    auto data = m_nid;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = type;
+    wcscpy_s(data.szInfoTitle, title);
+    wcscpy_s(data.szInfo, message);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &data)) UpdateTrayIcon();
 }
 
-// ── IME Toggle ────────────────────────────────────────────────
-
-void TrayIcon::ToggleIme()
+void TrayIcon::SyncTimer()
 {
-    bool nowDisabled = ImeSwitcher::Toggle();
+    m_warned = false;
+    if (m_ime.IsDisabled() && !m_ime.Restoring())
+    {
+        if (!SetTimer(m_hWnd, layoutTimer, 400, nullptr))
+            ShowBalloon(L"无法持续检查输入法", L"请手动检查前台应用的布局。", NIIF_WARNING);
+    }
+    else KillTimer(m_hWnd, layoutTimer);
+}
 
-    m_settings.ImeDisabled = nowDisabled;
-    m_settings.SavedLayoutHex = ImeSwitcher::SavedLayoutHex();
+void TrayIcon::ToggleIme(HWND target)
+{
+    const bool restoring = m_ime.IsDisabled();
+    const bool success = restoring ? m_ime.Restore() : m_ime.Disable(target);
     UpdateTrayIcon();
-    SaveSettings();
-    ShowBalloon(nowDisabled);
+    SyncTimer();
+    if (!success)
+        ShowBalloon(restoring ? L"恢复输入法失败" : L"切换到英文失败",
+            m_ime.Restoring() ? L"恢复未完成，请点击托盘图标重试。" :
+            L"请检查英文键盘、窗口权限和配置目录写入权限。", NIIF_ERROR);
+    else if (restoring)
+        ShowBalloon(L"输入法已恢复", L"已退出英文模式。");
+    else
+        ShowBalloon(L"英文模式已开启", L"将定期检查前台应用的键盘布局，点击托盘图标恢复。");
 }
-
-// ── Context Menu ──────────────────────────────────────────────
 
 void TrayIcon::ShowContextMenu()
 {
-    HMENU hMenu = CreatePopupMenu();
-
-    // Toggle item — text changes based on state
-    const wchar_t* toggleText = ImeSwitcher::IsDisabled()
-        ? L"恢复输入法" : L"禁用输入法";
-    AppendMenuW(hMenu, MF_STRING, IDM_TOGGLE_IME, toggleText);
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-
-    // Auto-start item with check state
-    AppendMenuW(hMenu,
-                MF_STRING | (m_settings.AutoStart ? MF_CHECKED : MF_UNCHECKED),
+    // 在菜单获取焦点前记录应用，避免向托盘窗口发送切换请求。
+    HWND target = Layout::Foreground();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, IDM_TOGGLE_IME,
+                m_ime.Restoring() ? L"重试恢复" : m_ime.IsDisabled() ? L"恢复输入法" : L"禁用输入法");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const auto enabled = AutoStartState(m_runCommand);
+    AppendMenuW(menu, MF_STRING | (enabled.value_or(false) ? MF_CHECKED : MF_UNCHECKED),
                 IDM_AUTO_START, L"开机自启");
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
-    // Exit
-    AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出");
-
-    // Get cursor position
-    POINT pt;
+    POINT pt{};
     GetCursorPos(&pt);
-
-    // Must call SetForegroundWindow before TrackPopupMenu
-    // so the menu closes properly when clicking elsewhere
     SetForegroundWindow(m_hWnd);
-
-    TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-                   pt.x, pt.y, 0, m_hWnd, nullptr);
-
-    // Required after TrackPopupMenu to restore foreground state
-    PostMessage(m_hWnd, WM_NULL, 0, 0);
-
-    DestroyMenu(hMenu);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                        pt.x, pt.y, 0, m_hWnd, nullptr);
+    PostMessageW(m_hWnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (command == IDM_TOGGLE_IME) ToggleIme(target);
+    else if (command) SendMessageW(m_hWnd, WM_COMMAND, command, 0);
 }
-
-// ── Menu Action Handlers ──────────────────────────────────────
 
 void TrayIcon::OnAutoStart()
 {
-    m_settings.AutoStart = !m_settings.AutoStart;
-    SaveSettings();
-    SetAutoStart(m_settings.AutoStart);
+    const auto enabled = AutoStartState(m_runCommand);
+    if (!enabled || m_runCommand.empty())
+    {
+        ShowBalloon(L"无法设置开机自启", L"请检查程序路径长度和注册表读取权限。", NIIF_ERROR);
+        return;
+    }
+    const bool enable = !*enabled;
+    const LSTATUS status = enable
+        ? RegSetKeyValueW(HKEY_CURRENT_USER, runKey, appName, REG_SZ, m_runCommand.c_str(),
+                          static_cast<DWORD>((m_runCommand.size() + 1) * sizeof(wchar_t)))
+        : RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, appName);
+    if (status != ERROR_SUCCESS || AutoStartState(m_runCommand) != enable)
+        ShowBalloon(L"开机自启设置失败", L"请检查注册表写入权限。", NIIF_ERROR);
+    else if (!WritePrivateProfileStringW(L"Settings", L"AutoStart", enable ? L"1" : L"0", m_file.c_str()))
+        ShowBalloon(L"配置保存失败", L"开机自启已更新，但无法同步本地配置。", NIIF_WARNING);
 }
 
-void TrayIcon::OnExit()
+void TrayIcon::OnExit(bool endingSession)
 {
-    // 依据应用保存的状态恢复，避免托盘窗口成为前台时误判布局。
-    if (m_settings.ImeDisabled && ImeSwitcher::RestoreIme())
+    if (m_exiting) return;
+    m_exiting = true;
+    KillTimer(m_hWnd, layoutTimer);
+    KillTimer(m_hWnd, retryTimer);
+    if (!m_ime.Restore() && !endingSession)
     {
-        m_settings.ImeDisabled = false;
-        m_settings.SavedLayoutHex.clear();
-        SaveSettings();
+        if (MessageBoxW(m_hWnd, L"输入法未完全恢复。仍要退出并在下次启动时重试吗？",
+                        appName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        {
+            m_exiting = false;
+            UpdateTrayIcon();
+            return;
+        }
     }
-
     RemoveTrayIcon();
     PostQuitMessage(0);
 }
 
-// ── GDI+ Icon Drawing ─────────────────────────────────────────
-
 HICON TrayIcon::CreateTrayIcon(Gdiplus::Color color, const wchar_t* text)
 {
-    // Initialize GDI+
-    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
-    ULONG_PTR gdiplusToken;
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
-
-    HICON hIcon = nullptr;
-
-    {
-        Gdiplus::Bitmap bitmap(32, 32, PixelFormat32bppARGB);
-        Gdiplus::Graphics graphics(&bitmap);
-        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-
-        // Draw colored circle
-        Gdiplus::SolidBrush circleBrush(color);
-        graphics.FillEllipse(&circleBrush, 2, 2, 28, 28);
-
-        // Choose font size based on text length
-        // text[1] non-zero → 2+ character text → smaller font
-        Gdiplus::Font font(text[1] ? L"Microsoft YaHei" : L"Segoe UI",
-                           text[1] ? 9.0f : 11.0f,
-                           Gdiplus::FontStyleBold);
-        Gdiplus::SolidBrush textBrush(Gdiplus::Color::White);
-        Gdiplus::StringFormat stringFormat;
-        stringFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
-        stringFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        Gdiplus::RectF layoutRect(0, 0, 32, 32);
-        graphics.DrawString(text, -1, &font, layoutRect,
-                           &stringFormat, &textBrush);
-
-        bitmap.GetHICON(&hIcon);
-    }
-
-    Gdiplus::GdiplusShutdown(gdiplusToken);
-    return hIcon;
-}
-
-// ── Config Persistence (INI file) ─────────────────────────────
-
-void TrayIcon::LoadSettings()
-{
-    // Default values
-    m_settings.ImeDisabled = false;
-    m_settings.AutoStart   = false;
-
-    if (GetFileAttributes(m_configFile) == INVALID_FILE_ATTRIBUTES)
-        return; // No settings file yet
-
-    UINT val = GetPrivateProfileInt(INI_SECTION, INI_IME_KEY,
-                                    0, m_configFile);
-    m_settings.ImeDisabled = (val != 0);
-
-    val = GetPrivateProfileInt(INI_SECTION, INI_AUTO_KEY,
-                               0, m_configFile);
-    m_settings.AutoStart = (val != 0);
-
-    wchar_t savedLayout[16] = {};
-    GetPrivateProfileString(INI_SECTION, INI_LAYOUT_KEY, L"", savedLayout,
-                            static_cast<DWORD>(sizeof(savedLayout) / sizeof(savedLayout[0])),
-                            m_configFile);
-    m_settings.SavedLayoutHex = savedLayout;
-}
-
-void TrayIcon::SaveSettings()
-{
-    // Ensure directory exists
-    if (GetFileAttributes(m_configDir) == INVALID_FILE_ATTRIBUTES)
-        CreateDirectory(m_configDir, nullptr);
-
-    wchar_t buf[8];
-    swprintf_s(buf, L"%d", m_settings.ImeDisabled ? 1 : 0);
-    WritePrivateProfileString(INI_SECTION, INI_IME_KEY,  buf, m_configFile);
-
-    swprintf_s(buf, L"%d", m_settings.AutoStart ? 1 : 0);
-    WritePrivateProfileString(INI_SECTION, INI_AUTO_KEY, buf, m_configFile);
-
-    WritePrivateProfileString(INI_SECTION, INI_LAYOUT_KEY,
-                              m_settings.SavedLayoutHex.c_str(), m_configFile);
-}
-
-// ── Auto-Start (Registry) ─────────────────────────────────────
-
-void TrayIcon::SetAutoStart(bool enable)
-{
-    HKEY hKey = nullptr;
-    LONG result = RegOpenKeyEx(HKEY_CURRENT_USER, AUTO_START_KEY,
-                               0, KEY_SET_VALUE, &hKey);
-    if (result != ERROR_SUCCESS) return;
-
-    if (enable)
-    {
-        wchar_t exePath[MAX_PATH];
-        GetModuleFileName(nullptr, exePath, MAX_PATH);
-
-        // Build quoted path: "C:\...\DisableInputGaming.exe"
-        wchar_t value[MAX_PATH + 4];
-        swprintf_s(value, L"\"%s\"", exePath);
-
-        RegSetValueEx(hKey, APP_NAME, 0, REG_SZ,
-                      reinterpret_cast<const BYTE*>(value),
-                      static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t)));
-    }
-    else
-    {
-        RegDeleteValue(hKey, APP_NAME);
-    }
-
-    RegCloseKey(hKey);
-}
-
-void TrayIcon::UpdateAutoStartState()
-{
-    HKEY hKey = nullptr;
-    LONG result = RegOpenKeyEx(HKEY_CURRENT_USER, AUTO_START_KEY,
-                               0, KEY_QUERY_VALUE, &hKey);
-    if (result != ERROR_SUCCESS)
-    {
-        m_settings.AutoStart = false;
-        return;
-    }
-
-    DWORD type;
-    wchar_t val[1024];
-    DWORD size = sizeof(val);
-    result = RegQueryValueEx(hKey, APP_NAME, nullptr, &type,
-                             reinterpret_cast<BYTE*>(val), &size);
-    RegCloseKey(hKey);
-
-    m_settings.AutoStart = (result == ERROR_SUCCESS);
+    Gdiplus::Bitmap bitmap(32, 32, PixelFormat32bppARGB);
+    Gdiplus::Graphics graphics(&bitmap);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::SolidBrush background(color);
+    graphics.FillEllipse(&background, 2, 2, 28, 28);
+    Gdiplus::Font font(L"Microsoft YaHei", text[1] ? 9.0f : 11.0f, Gdiplus::FontStyleBold);
+    Gdiplus::SolidBrush foreground(Gdiplus::Color::White);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    graphics.DrawString(text, -1, &font, Gdiplus::RectF(0, 0, 32, 32), &format, &foreground);
+    HICON icon = nullptr;
+    bitmap.GetHICON(&icon);
+    return icon;
 }

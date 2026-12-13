@@ -1,66 +1,54 @@
-# AGENTS.md
+# DisableInputGaming 项目说明
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+这是一个 Windows x64 托盘工具，使用 C++17、原生 Win32 和 GDI+。新增和修改的项目文档及代码注释使用中文。
 
-## Build & Run (MFC C++)
+## 构建与发布
 
-**Prerequisites:** Visual Studio 2022 with "Desktop development with C++" workload and MFC components.
+构建需要 Visual Studio 2022 的“使用 C++ 的桌面开发”工作负载、Windows SDK 和 CMake 3.20 或更高版本。
 
-```bash
-# Configure (generate VS solution)
-cmake -B build -G "Visual Studio 17 2022" -A x64
+在项目根目录运行以下命令。
 
-# Build Release
-cmake --build build --config Release
-
-# Or open build\DisableInputGaming.sln in Visual Studio
+```powershell
+.\build.ps1
 ```
 
-Output: `build\Release\DisableInputGaming.exe` (~200-500 KB, no runtime needed).
+也可双击 `build.bat`。脚本默认生成 Release 版，运行 CTest，向 dist 下的版本目录复制单个 EXE，并生成仅包含 EXE 的 ZIP 和 SHA256 文件。使用 -SkipZip 跳过压缩。-Clean 会删除项目根目录下的 build 和 dist，请勿将个人文件放入这些目录。自定义输出路径时不支持自动清理。
 
-### Legacy C# build (still present in repo)
+手动构建及测试可运行以下命令。
 
-```bash
-dotnet build
-dotnet publish -c Release -r win-x64
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-## Architecture
+发布文件为 `build\Release\DisableInputGaming.exe`，使用 /MT 静态链接 MSVC 运行库。应用图标和清单由资源编译器嵌入，运行时只需 EXE 和 Windows 系统组件。无需安装 MFC、.NET 或单独的 VC++ 运行库。
 
-This is a **system tray utility** that toggles the Windows IME (中文输入法) on/off — preventing accidental IME activation while gaming.
+## 使用与配置
 
-### MFC C++ project structure
+- 启动前先退出旧版。应用通过命名互斥对象限制单实例。
+- 左键单击托盘图标开启英文模式，再次单击恢复。右键菜单提供切换、开机自启和退出功能。
+- 英文模式使用美式键盘。开启期间约每 400 毫秒检查前台窗口，若布局改变则尝试切回英文。此行为作用于所有前台应用。应用可以拒绝请求，权限差异、窗口无响应或布局未安装都可能导致切换失败。程序不拦截系统快捷键。
+- 正常退出和会话结束时尝试恢复布局。若出现恢复失败提示，检查原布局是否已安装、窗口是否响应，以及配置目录是否可写。退出后可在下次启动时重试。
+- 配置保存在 `%LocalAppData%\DisableInputGaming\settings.ini`。ImeDisabled 为 0 时关闭，1 时重启继续英文模式，2 时重启先尝试恢复。SavedDefaultHex 和 SavedLayoutHex 分别记录默认布局和最初的活动布局。Targets 记录参与切换的线程、窗口和原布局，仅对仍匹配的窗口恢复。旧版只有 SavedLayoutHex 时使用它作为默认布局的恢复依据。
+- 开机自启以 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 DisableInputGaming 值为准。移动 EXE 前先取消自启，移至目标位置后按需重新启用。
 
-| File | Role |
-|---|---|
-| `Main.cpp` | Entry point. `CWinApp` subclass. Single-instance `CreateMutex`, GDI+ init/shutdown. Creates `TrayIcon`. |
-| `TrayIcon.h/.cpp` | Hidden `CWnd` for tray messages. `Shell_NotifyIcon` management, context menu (`CMenu`), INI config persistence, registry auto-start, GDI+ icon drawing. |
-| `ImeSwitcher.h/.cpp` | Static class. Direct Win32 calls: `LoadKeyboardLayout`, `GetKeyboardLayout`, `SystemParametersInfo(SPI_SETDEFAULTINPUTLANG)`, `SendMessage(WM_INPUTLANGCHANGEREQUEST)`. |
-| `Settings.h` | `AppSettings` struct (`ImeDisabled`, `AutoStart`). |
-| `pch.h` | Precompiled header — MFC, Shell API, GDI+ includes. |
-| `Resource.h` | Menu command IDs (`IDM_TOGGLE_IME`, `IDM_AUTO_START`, `IDM_EXIT`). |
-| `DisableInputGaming.rc` | Embeds `app.manifest`. |
-| `app.manifest` | DPI awareness (PerMonitorV2) and OS compatibility. |
-| `CMakeLists.txt` | Build config: MFC shared DLL, C++17, links `gdiplus`. |
+## 代码结构
 
-### Data flow
+| 文件 | 职责 |
+| --- | --- |
+| Main.cpp | 单实例、GDI+ 生命周期、配置目录和消息循环 |
+| TrayIcon.cpp | 隐藏窗口、托盘图标与重试、菜单、通知、自启和退出 |
+| ImeSwitcher.cpp | 模式状态、保存与恢复、失败回滚、前台布局检查 |
+| Layout.cpp | Win32 布局查询、加载、系统默认设置、限时窗口消息 |
+| Settings.cpp | INI 恢复记录的读取和写入 |
+| DisableInputGaming.rc | 引用 assets/app.ico 和 app.manifest |
 
-1. User clicks tray icon (left) or menu item → `TrayIcon::ToggleIme()`
-2. → `ImeSwitcher::Toggle()` which either disables (saves current layout → switches to English `00000409`) or restores (loads saved layout)
-3. → `TrayIcon` updates icon, tooltip, balloon tip, and persists `AppSettings` to `%LocalAppData%\DisableInputGaming\settings.ini`
+## 回归测试
 
-### Settings
+- ImeSwitching 使用临时 INI 和模拟布局接口，检查不同默认布局、多个窗口、拒绝切换、异常重启、恢复重试和旧配置迁移。
+- TrayBehavior 使用真实隐藏窗口，隔离系统托盘、输入法和注册表，检查托盘重试、Explorer 重启、通知、自启和退出。
+- Win32Layouts 查询本机实际布局，向测试窗口发送布局消息，不改变系统默认布局。
+- PortableBuild 检查运行库依赖和清理边界。
 
-`AppSettings` (INI at `%LocalAppData%\DisableInputGaming\settings.ini`):
-- `ImeDisabled` — `0` or `1`, last known state reapplied on startup
-- `AutoStart` — `0` or `1`, registry key at `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-
-### Key implementation details
-
-- **Single instance** via `CreateMutex("DisableInputGaming_SingleInstance")`. Shows `MessageBox` if already running.
-- **Icons drawn programmatically** with GDI+ at startup (32×32 ARGB bitmap, colored circle + text overlay → `GetHICON()`). No embedded icon resources.
-- **Context menu** is dynamically created (`CMenu::CreatePopupMenu` + `AppendMenu` + `TrackPopupMenu`). Text and check state updated before display.
-- **`TaskbarCreated` message** is registered and handled so the tray icon is re-added after Explorer restart.
-- **On exit**: IME restored, tray icon removed via `NIM_DELETE`, `PostQuitMessage(0)` to end message loop.
-- **Error handling** is best-effort — registry and file I/O silently catch failures.
-- **`ON_REGISTERED_MESSAGE`** requires `m_uTaskbarRestartMsg` to be a `static` member (address is stored in the message map).
+不要将 HKL 格式化为八位字符串后作为 KLID 传给 LoadKeyboardLayout。恢复时应先从已加载的布局列表匹配句柄。托盘状态应只读，禁止在界面刷新时重写恢复记录。

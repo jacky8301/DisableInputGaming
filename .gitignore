@@ -1,0 +1,7 @@
+# 构建与打包产物
+build/
+dist/
+
+# Visual Studio
+.vs/
+out/

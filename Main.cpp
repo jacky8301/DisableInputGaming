@@ -1,57 +1,52 @@
 #include "pch.h"
 #include "TrayIcon.h"
 
-// ── Entry point ───────────────────────────────────────────────
+namespace {
+    int Run(HINSTANCE instance)
+    {
+        PWSTR local = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return 1;
+        std::wstring dir = std::wstring(local) + L"\\DisableInputGaming";
+        CoTaskMemFree(local);
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return 1;
 
-int WINAPI WinMain(_In_ HINSTANCE     hInstance,
-                   _In_opt_ HINSTANCE hPrevInstance,
-                   _In_ LPSTR         lpCmdLine,
-                   _In_ int           nCmdShow)
+        TrayIcon tray(instance, dir + L"\\settings.ini");
+        if (!tray.Initialize()) return 1;
+        MSG msg{};
+        while (true)
+        {
+            const BOOL status = GetMessageW(&msg, nullptr, 0, 0);
+            if (status <= 0) return status < 0 ? 1 : static_cast<int>(msg.wParam);
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
 {
-    UNREFERENCED_PARAMETER(hPrevInstance);
-    UNREFERENCED_PARAMETER(lpCmdLine);
-    UNREFERENCED_PARAMETER(nCmdShow);
-
-    // ── Single-instance enforcement ─────────────────────────
-    HANDLE hMutex = CreateMutex(nullptr, TRUE,
-                                L"DisableInputGaming_SingleInstance");
-    if (hMutex == nullptr)
-        return 1;
-
+    // 持有对象句柄即可确保单实例，无需获取互斥锁所有权。
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"DisableInputGaming_SingleInstance");
+    if (!mutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
-        MessageBox(nullptr,
-                   L"DisableInputGaming 已在运行中。\n请查看系统托盘图标。",
-                   L"提示", MB_OK | MB_ICONINFORMATION);
-        if (hMutex) CloseHandle(hMutex);
+        CloseHandle(mutex);
+        MessageBoxW(nullptr, L"DisableInputGaming 已在运行中。\n请查看系统托盘图标。",
+                    L"提示", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
 
-    // ── GDI+ initialization ─────────────────────────────────
-    Gdiplus::GdiplusStartupInput gdiplusInput;
-    ULONG_PTR gdiplusToken;
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusInput, nullptr);
-
-    // ── Create the tray icon application ────────────────────
-    TrayIcon trayIcon(hInstance);
-    if (!trayIcon.Initialize())
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    int result = 1;
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok)
     {
-        Gdiplus::GdiplusShutdown(gdiplusToken);
-        if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
-        return 1;
+        result = Run(instance);
+        Gdiplus::GdiplusShutdown(token);
     }
-
-    // ── Message loop ────────────────────────────────────────
-    MSG msg;
-    while (GetMessage(&msg, nullptr, 0, 0))
-    {
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-    }
-
-    // ── Cleanup ─────────────────────────────────────────────
-    Gdiplus::GdiplusShutdown(gdiplusToken);
-    if (hMutex) { ReleaseMutex(hMutex); CloseHandle(hMutex); }
-
-    return static_cast<int>(msg.wParam);
+    CloseHandle(mutex);
+    if (result)
+        MessageBoxW(nullptr, L"无法初始化托盘程序或访问本地配置。", L"DisableInputGaming", MB_ICONERROR);
+    return result;
 }

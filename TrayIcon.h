@@ -1,70 +1,40 @@
 #pragma once
 
-#include "Settings.h"
+#include "ImeSwitcher.h"
 #include <gdiplus.h>
+#include <optional>
 
-// Custom message sent to the hidden window on tray icon events
-#define WM_TRAY_CALLBACK  (WM_APP + 1)
-
-/// System tray application — manages NotifyIcon, context menu,
-/// config persistence, and auto-start registry key.
-/// Pure Win32 API — no MFC dependency.
 class TrayIcon
 {
 public:
-    explicit TrayIcon(HINSTANCE hInstance);
+    TrayIcon(HINSTANCE instance, const std::wstring& file);
     ~TrayIcon();
-
-    /// Create the hidden window and add the tray icon.
-    /// Returns TRUE on success.
     BOOL Initialize();
-
     HWND GetHwnd() const { return m_hWnd; }
 
 private:
-    // ── Window procedure (static → dispatches to instance) ──
-    static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg,
-                                    WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK WndProc(HWND window, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
-
-    // ── IME toggle ─────────────────────────────────────────
-    void ToggleIme();
-
-    // ── Tray icon management ───────────────────────────────
-    void AddTrayIcon();
+    void ToggleIme(HWND target);
     void UpdateTrayIcon();
     void RemoveTrayIcon();
     void ShowContextMenu();
-    void ShowBalloon(bool imeDisabled);
-
-    // ── Icon drawing ───────────────────────────────────────
+    void ShowBalloon(const wchar_t* title, const wchar_t* message, DWORD type = NIIF_INFO);
     HICON CreateTrayIcon(Gdiplus::Color color, const wchar_t* text);
-
-    // ── Config persistence (INI file) ──────────────────────
-    void LoadSettings();
-    void SaveSettings();
-
-    // ── Auto-start ─────────────────────────────────────────
-    void SetAutoStart(bool enable);
-    void UpdateAutoStartState();
     void OnAutoStart();
+    void OnExit(bool endingSession = false);
+    void SyncTimer();
 
-    // ── Exit ───────────────────────────────────────────────
-    void OnExit();
-
-    // ── Data ───────────────────────────────────────────────
-    HINSTANCE        m_hInstance;
-    HWND             m_hWnd;
-    NOTIFYICONDATAW  m_nid;
-    AppSettings      m_settings;
-    HICON            m_hIconNormal;
-    HICON            m_hIconDisabled;
-    UINT             m_uTaskbarRestartMsg;
-    bool             m_initialized;
-
-    wchar_t m_configDir[MAX_PATH];
-    wchar_t m_configFile[MAX_PATH];
-
-    // Window class atom (registered once per process)
-    static ATOM s_wndClassAtom;
+    HINSTANCE m_instance;
+    ImeSwitcher m_ime;
+    HWND m_hWnd = nullptr;
+    NOTIFYICONDATAW m_nid{};
+    HICON m_normal = nullptr;
+    HICON m_disabled = nullptr;
+    UINT m_restartMsg = 0;
+    bool m_added = false;
+    bool m_warned = false;
+    bool m_exiting = false;
+    std::wstring m_runCommand;
+    std::wstring m_file;
 };
