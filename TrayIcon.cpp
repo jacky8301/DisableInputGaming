@@ -23,7 +23,8 @@ namespace {
         case SwitchIssue::DefaultLayout: return L"系统拒绝更改默认布局，请重试。";
         case SwitchIssue::Window: return L"应用未响应或拒绝切换，请检查权限。";
         case SwitchIssue::Settings: return L"配置保存失败，请检查目录写入权限。";
-        case SwitchIssue::Record: return L"恢复记录不完整，请检查配置文件。";
+        case SwitchIssue::UnsavedRestore: return L"恢复状态未保存，请修复写入权限后重试。";
+        case SwitchIssue::Record: return L"恢复记录损坏，请检查配置文件后重试。";
         case SwitchIssue::Timeout: return L"部分窗口尚未恢复，请重试。";
         default: return L"请检查键盘布局后重试。";
         }
@@ -492,10 +493,14 @@ void TrayIcon::OnExit(bool endingSession)
     KillTimer(m_hWnd, retryTimer);
     if (!m_ime.Restore() && !endingSession)
     {
-        if (MessageBoxW(m_hWnd, L"输入法未完全恢复。仍要退出并在下次启动时重试吗？",
+        const auto prompt = m_ime.LastIssue() == SwitchIssue::UnsavedRestore
+            ? L"无法保存恢复状态，下次启动可能重新开启英文模式。建议检查配置目录的写入权限后重试。\n仍要退出吗？"
+            : L"输入法未完全恢复。仍要退出并在下次启动时重试吗？";
+        if (MessageBoxW(m_hWnd, prompt,
                         L"游戏输入助手", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         {
             m_exiting = false;
+            m_notice.clear();
             UpdateTrayIcon();
             return;
         }

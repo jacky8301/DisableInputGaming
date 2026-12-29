@@ -1,6 +1,5 @@
 #include "pch.h"
 #include "ImeSwitcher.h"
-#include <vector>
 
 namespace Layout {
     HKL Default()
@@ -16,21 +15,21 @@ namespace Layout {
                && Default() == layout;
     }
 
-    HKL Resolve(DWORD id)
+    std::vector<HKL> Loaded()
     {
         const int size = GetKeyboardLayoutList(0, nullptr);
-        if (!id || size <= 0) return nullptr;
-        std::vector<HKL> layouts(size);
-        const int count = GetKeyboardLayoutList(size, layouts.data());
-        for (int i = 0; i < count; ++i)
-            if (HandleToULong(layouts[i]) == id) return layouts[i];
-        return nullptr;
+        if (size <= 0) return {};
+        // 多留一个位置检测列表增长。两次调用之间数量变化时，不用残缺的列表判断布局缺失。
+        std::vector<HKL> layouts(size + 1);
+        if (GetKeyboardLayoutList(size + 1, layouts.data()) != size) return {};
+        layouts.resize(size);
+        return layouts;
     }
 
     HKL English()
     {
         // 美式键盘的标准 HKL 与 KLID 不同。优先复用已加载的句柄。
-        if (HKL loaded = Resolve(0x04090409)) return loaded;
+        if (HKL loaded = Resolve(usEnglishHkl)) return loaded;
         HKL loaded = LoadKeyboardLayoutW(L"00000409", 0);
         return LOWORD(HandleToULong(loaded)) == 0x0409 ? loaded : nullptr;
     }

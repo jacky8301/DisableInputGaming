@@ -12,10 +12,16 @@ namespace {
     const HKL en = reinterpret_cast<HKL>(0x04090409);
     const HWND app = reinterpret_cast<HWND>(1);
     HKL current = zh, original = nullptr;
+    bool englishLoaded = false;
     HWND foregroundWindow = app;
     std::time_t fakeTime = 1800000000;
     std::time_t Now() { return fakeTime; }
     std::wstring runValue, lastTip, lastTitle;
+    std::wstring exitPrompt;
+    int CancelExit(HWND, LPCWSTR message, LPCWSTR, UINT) {
+        exitPrompt = message;
+        return IDNO;
+    }
     UINT severity = 0;
     BOOL Notify(DWORD action, NOTIFYICONDATAW* icon)
     {
@@ -83,11 +89,27 @@ namespace {
 #define RegGetValueW ReadRun
 #define RegSetKeyValueW WriteRun
 #define RegDeleteKeyValueW RemoveRun
+#define MessageBoxW CancelExit
 #include "../TrayIcon.cpp"
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); return 1; } } while (false)
 int CheckTray(const wchar_t* file)
 {
+    {
+        // 上次记录的是美式键盘，本次登录只有中文，且没有窗口需要恢复。
+        available = true;
+        original = zh;
+        AppSettings pending{ 0x04090409, 0x04090409, true };
+        CHECK(pending.Save(file));
+        TrayIcon tray(GetModuleHandleW(nullptr), file, Now);
+        CHECK(tray.Initialize());
+        CHECK(balloons == 0 && lastTip.find(L"自由输入") != std::wstring::npos);
+        CHECK(!pending.Load(file) && !englishLoaded && original == zh && current == zh);
+        SendMessageW(tray.GetHwnd(), WM_COMMAND, IDM_TOGGLE_IME, 0);
+        CHECK(englishLoaded && original == en && current == en);
+        SendMessageW(tray.GetHwnd(), WM_COMMAND, IDM_TOGGLE_IME, 0);
+        CHECK(original == zh && current == zh && !pending.Load(file));
+    }
     {
         // 设置无法写入时，不应暗中占用快捷键或切换布局。
         available = true;
@@ -101,6 +123,38 @@ int CheckTray(const wchar_t* file)
         CHECK(severity == NIIF_ERROR);
         SendMessageW(hwnd, WM_COMMAND, IDM_TOGGLE_IME, 0);
         CHECK(original == zh && current == zh && severity == NIIF_ERROR);
+    }
+    {
+        // 恢复记录损坏时只允许重读，避免点击托盘覆盖原有记录。
+        AppSettings pending{ 0x08040804, 0x08040804, true };
+        CHECK(pending.Save(file));
+        CHECK(WritePrivateProfileStringW(L"Settings", L"SavedDefaultHex", L"?", file));
+        TrayIcon tray(GetModuleHandleW(nullptr), file, Now);
+        CHECK(tray.Initialize() && lastTip.find(L"重试恢复") != std::wstring::npos);
+        const HWND hwnd = tray.GetHwnd();
+        SendMessageW(hwnd, trayCallback, 0, MAKELPARAM(NIN_SELECT, 1));
+        CHECK(current == zh && original == zh && pending.Load(file) && !pending.savedDefault);
+        CHECK(WritePrivateProfileStringW(L"Settings", L"SavedDefaultHex", L"08040804", file));
+        SendMessageW(hwnd, trayCallback, 0, MAKELPARAM(NIN_SELECT, 1));
+        CHECK(lastTip.find(L"自由输入") != std::wstring::npos && !pending.Load(file));
+    }
+    {
+        // 同时阻止更新配置和创建备用标记。取消退出后，修复权限即可重试。
+        TrayIcon tray(GetModuleHandleW(nullptr), file, Now);
+        CHECK(tray.Initialize());
+        const HWND hwnd = tray.GetHwnd();
+        SendMessageW(hwnd, WM_COMMAND, IDM_TOGGLE_IME, 0);
+        CHECK(current == en);
+        const auto marker = std::wstring(file) + L".restore";
+        CHECK(CreateDirectoryW(marker.c_str(), nullptr));
+        CHECK(SetFileAttributesW(file, FILE_ATTRIBUTE_READONLY));
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        CHECK(SetFileAttributesW(file, FILE_ATTRIBUTE_NORMAL));
+        CHECK(RemoveDirectoryW(marker.c_str()));
+        CHECK(exitPrompt.find(L"重新开启英文模式") != std::wstring::npos);
+        CHECK(added && lastTip.find(L"重试") != std::wstring::npos && original == zh && current == zh);
+        SendMessageW(hwnd, WM_COMMAND, IDM_TOGGLE_IME, 0);
+        CHECK(lastTip.find(L"自由输入") != std::wstring::npos && current == zh);
     }
     available = false;
     versions = 0;
@@ -226,8 +280,11 @@ int CheckTray(const wchar_t* file)
 namespace Layout {
     HWND Foreground() { return foregroundWindow; }
     HKL Default() { return original; }
-    HKL English() { return en; }
-    HKL Resolve(DWORD id) { return id == HandleToULong(zh) ? zh : id == HandleToULong(en) ? en : nullptr; }
+    HKL English() { englishLoaded = true; return en; }
+    std::vector<HKL> Loaded() {
+        if (englishLoaded) return { zh, en };
+        return { zh };
+    }
     HKL Current(DWORD thread) { return thread ? current : nullptr; }
     DWORD Thread(HWND window) { return window == app ? 1 : 0; }
     bool SetDefault(HKL layout) { original = layout; return true; }
